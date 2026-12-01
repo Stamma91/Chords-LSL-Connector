@@ -18,6 +18,7 @@ jobs:
       - run: npm install
       - run: npx tsc --noEmit
       - run: cargo test --manifest-path src-tauri/Cargo.toml wifi_tests
+      - run: npm install --no-save @tauri-apps/cli@2
       - run: npx tauri build --bundles msi
       - uses: actions/upload-artifact@v4
         with:
