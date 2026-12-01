@@ -17,10 +17,12 @@ jobs:
           node-version: '22'
       - run: npm install
       - run: npx tsc --noEmit
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --bin Chords-Lsl-Connector wifi_tests
+      - run: cargo test --manifest-path src-tauri/Cargo.toml wifi_tests
       - run: npx tauri build --bundles msi
       - uses: actions/upload-artifact@v4
         with:
           name: npg-lite-windows-test
           path: src-tauri/target/release/bundle/msi/*.msi
           if-no-files-found: error
+
+# Windows bench-test build; no release publication.
