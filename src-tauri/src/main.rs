@@ -348,7 +348,7 @@ async fn start_wifistreaming(app_handle: AppHandle, host: String, channels: usiz
             if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = socket.get_mut() {
                 if tcp.set_read_timeout(Some(Duration::from_secs(3))).is_err() { thread::sleep(Duration::from_secs(2)); continue; }
             }
-            let mut info = match StreamInfo::new("NPG-Lite", "EXG", channels as i32, 500.0, ChannelFormat::Float32, "uidwifi007") {
+            let mut info = match StreamInfo::new("NPG-Lite", "EXG", channels as u32, 500.0, ChannelFormat::Float32, "uidwifi007") {
                 Ok(i) => i, Err(e) => { eprintln!("LSL info: {}", e); let _ = app_handle.emit("connection", "Error"); return; }
             };
             let mut desc = info.desc();
