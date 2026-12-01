@@ -323,7 +323,7 @@ async fn start_wifistreaming(app_handle: AppHandle) {
         let mut info = StreamInfo::new(
             stream_name,
             "EXG",
-            3,
+            6,
             500.0,
             ChannelFormat::Float32,
             "uidwifi007",
@@ -335,12 +335,16 @@ async fn start_wifistreaming(app_handle: AppHandle) {
 
         let outlet = StreamOutlet::new(&info, 0, 360).expect("Failed to create StreamOutlet");
 
-        let ws_url = "ws://multi-emg.local:81";
+        let host = std::env::var("CHORDS_WIFI_HOST").unwrap_or_else(|_| "192.168.4.1".into());
+        let ws_url = format!("ws://{}:81/", host);
         let (mut socket, _) =
-            connect(Url::parse(ws_url).expect("Failed to parse URL")).expect("WebSocket failed");
+            match Url::parse(&ws_url).ok().and_then(|url| connect(url).map_err(|e| eprintln!("WebSocket: {}", e)).ok()) {
+                Some(connection) => connection,
+                None => { let _ = app_handle.emit("connection", "Disconnected"); return; }
+            };
         println!("{} WebSocket connected!", stream_name);
         let _ = app_handle.emit("connection", "Connected");
-        let mut block_size = 13;
+        let block_size = 15;
         let mut packet_size = 0;
         let mut data_size = 0;
         let mut sample_size = 0;
@@ -356,6 +360,7 @@ async fn start_wifistreaming(app_handle: AppHandle) {
         loop {
             match socket.read_message() {
                 Ok(Message::Binary(data)) => {
+                    if data.len() != 300 { eprintln!("Unexpected Beast packet length: {}", data.len()); continue; }
                     data_size += data.len();
                     let elapsed_time = start_time.elapsed().as_secs_f64();
 
@@ -399,9 +404,9 @@ async fn start_wifistreaming(app_handle: AppHandle) {
                         let sample_number = block[0];
                         let mut channel_data = vec![];
 
-                        for channel in 0..3 {
+                        for channel in 0..6 {
                             let offset = 1 + (channel * 2);
-                            let sample = i16::from_be_bytes([block[offset], block[offset + 1]]);
+                            let sample = u16::from_be_bytes([block[offset], block[offset + 1]]);
                             channel_data.push(sample as f32);
                         }
                         sample_count += 1;
