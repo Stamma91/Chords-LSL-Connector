@@ -10,6 +10,17 @@ import { faWindows, faApple, faDebian } from '@fortawesome/free-brands-svg-icons
 
 const App = () => {
   const [deviceConnected, setDeviceConnected] = useState(false);
+  const [wifiHost, setWifiHost] = useState("192.168.4.1");
+  const [wifiChannels, setWifiChannels] = useState(6);
+  const [wifiSetup, setWifiSetup] = useState(false);
+  const [wifiStatus, setWifiStatus] = useState("");
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("chords-wifi") || "{}");
+      if (typeof saved.host === "string") setWifiHost(saved.host);
+      if (saved.channels === 3 || saved.channels === 6) setWifiChannels(saved.channels);
+    } catch { /* defaults */ }
+  }, []);
   const portRef = useRef<unknown>(null);
   const [activeButton, setActiveButton] = useState<"serial" | "wifi" | "bluetooth" | null>(null);
   const [devices, setDevices] = useState<{ name: string; id: string }[]>([]);
@@ -43,10 +54,15 @@ const App = () => {
     try {
       setconnecting(true);
       setTotalSample(0);
-      await core.invoke("start_wifistreaming");
+      await core.invoke("start_wifistreaming", { host: wifiHost.trim(), channels: wifiChannels });
+      try { localStorage.setItem("chords-wifi", JSON.stringify({host: wifiHost.trim(), channels: wifiChannels})); } catch { /* storage unavailable */ }
+      setWifiSetup(false);
       isProcessing.current = true;
    
     } catch (error) {
+      setconnecting(false);
+      setWifiStatus(String(error));
+      setActiveButton(null);
       console.error('Failed to connect to device:', error);
     }
   };
@@ -148,9 +164,12 @@ const App = () => {
 
       unlistenFns.push(unlistenSamplerate);
 
-      const unlistenconnection = await listen('connection', () => {
-        setDeviceConnected(true);
+      const unlistenconnection = await listen('connection', (event) => {
+        const status = String(event.payload).trim();
+        setDeviceConnected(status === "Connected");
         setconnecting(false);
+        setWifiStatus(status);
+        if (status === "Error") setActiveButton(null);
       });
 
       unlistenFns.push(unlistenconnection);
@@ -230,7 +249,7 @@ const App = () => {
                       ConnectserialDevice();
                       break;
                     case "wifi":
-                      ConnectwifiDevice();
+                      setWifiSetup(true);
                       break;
                     default:
                       console.log("Unknown type selected");
@@ -293,6 +312,7 @@ const App = () => {
             </button>
           </div>
 
+          {wifiStatus && <p className="text-white text-sm mt-2">Connection: {wifiStatus}{wifiStatus === "Disconnected" ? " — retrying WiFi automatically" : ""}</p>}
           {deviceConnected ? (
             <>
               <div className="bg-gray-800 rounded-lg p-2 border border-gray-700 mt-2">
@@ -374,6 +394,26 @@ const App = () => {
             </>
           )}
         </div>
+        {wifiSetup && (
+          <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50">
+            <div className="bg-gray-800 text-white rounded-lg p-6 w-full max-w-md space-y-4">
+              <h2 className="text-xl font-semibold">WiFi configuration</h2>
+              <label className="block">Device profile
+                <select className="block w-full bg-gray-700 p-2" value={wifiChannels} onChange={e => { const n = Number(e.target.value); setWifiChannels(n); setWifiHost(n === 6 ? "192.168.4.1" : "multi-emg.local"); }}>
+                  <option value={6}>NPG Lite Beast (6 channels)</option>
+                  <option value={3}>Legacy WiFi (3 channels)</option>
+                </select>
+              </label>
+              <label className="block">IP address or hostname (port 81)
+                <input className="block w-full bg-gray-700 p-2" value={wifiHost} onChange={e => setWifiHost(e.target.value)} />
+              </label>
+              <div className="flex gap-3">
+                <button className="bg-purple-600 rounded p-2" onClick={ConnectwifiDevice}>Connect</button>
+                <button className="bg-gray-600 rounded p-2" onClick={() => { setWifiSetup(false); setActiveButton(null); }}>Cancel</button>
+              </div>
+            </div>
+          </div>
+        )}
         {scane && (
           <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
             <div className="bg-white dark:bg-gray-800 rounded-lg shadow-xl max-w-md w-full mx-4 border border-gray-200 dark:border-gray-700 max-h-[90vh] flex flex-col">
