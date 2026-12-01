@@ -316,135 +316,113 @@ fn calculate_rate(data_size: usize, elapsed_time: f64) -> f64 {
 
 // ─── WiFi streaming ───────────────────────────────────────────────────────────
 
+static WIFI_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn decode_wifi_packet(data: &[u8], channels: usize) -> Option<Vec<(u8, Vec<f32>)>> {
+    let size = match channels { 3 => 13, 6 => 15, _ => return None };
+    if data.is_empty() || data.len() % size != 0 || (channels == 6 && data.len() != 300) { return None; }
+    Some(data.chunks_exact(size).map(|block| {
+        (block[0], (0..channels).map(|i| {
+            let bytes = [block[1+2*i], block[2+2*i]];
+            if channels == 3 { i16::from_be_bytes(bytes) as f32 } else { u16::from_be_bytes(bytes) as f32 }
+        }).collect())
+    }).collect())
+}
+
 #[tauri::command]
-async fn start_wifistreaming(app_handle: AppHandle) {
+async fn start_wifistreaming(app_handle: AppHandle, host: String, channels: usize) -> Result<(), String> {
+    if !matches!(channels, 3 | 6) { return Err("Select 3 or 6 channels".into()); }
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') { return Err("Enter an IPv4 address or hostname".into()); }
+    let url = Url::parse(&format!("ws://{}:81/", host)).map_err(|e| e.to_string())?;
+    if WIFI_RUNNING.swap(true, Ordering::AcqRel) { return Err("WiFi already running".into()); }
     tauri::async_runtime::spawn_blocking(move || {
-        let stream_name = "NPG-Lite";
-        let mut info = StreamInfo::new(
-            stream_name,
-            "EXG",
-            6,
-            500.0,
-            ChannelFormat::Float32,
-            "uidwifi007",
-        )
-        .expect("Failed to create StreamInfo");
-        let mut desc = info.desc();
-        let mut resinfo = desc.append_child("resinfo");
-        resinfo.append_child_value("resolution", "12");
-
-        let outlet = StreamOutlet::new(&info, 0, 360).expect("Failed to create StreamOutlet");
-
-        let host = std::env::var("CHORDS_WIFI_HOST").unwrap_or_else(|_| "192.168.4.1".into());
-        let ws_url = format!("ws://{}:81/", host);
-        let (mut socket, _) =
-            match Url::parse(&ws_url).ok().and_then(|url| connect(url).map_err(|e| eprintln!("WebSocket: {}", e)).ok()) {
-                Some(connection) => connection,
-                None => { let _ = app_handle.emit("connection", "Disconnected"); return; }
-            };
-        println!("{} WebSocket connected!", stream_name);
-        let _ = app_handle.emit("connection", "Connected");
-        let block_size = 15;
-        let mut packet_size = 0;
-        let mut data_size = 0;
-        let mut sample_size = 0;
-        let mut previous_sample_number: Option<u8> = None;
-        let mut previous_data = vec![];
-        let mut sample_count = 0;
-        let mut samplelost = 0;
-        let mut start_time = Instant::now();
-        const BUFFER_SIZE: usize = 20;
-
-        let mut buffer: VecDeque<f64> = VecDeque::with_capacity(BUFFER_SIZE);
-
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { WIFI_RUNNING.store(false, Ordering::Release); } }
+        let _reset = Reset;
         loop {
-            match socket.read_message() {
-                Ok(Message::Binary(data)) => {
-                    if data.len() != 300 { eprintln!("Unexpected Beast packet length: {}", data.len()); continue; }
-                    data_size += data.len();
-                    let elapsed_time = start_time.elapsed().as_secs_f64();
-
-                    if elapsed_time >= 1.0 {
-                        let samples_per_second = calculate_rate(sample_size, elapsed_time);
-                        let refresh_rate = calculate_rate(packet_size, elapsed_time);
-                        let bytes_per_second = calculate_rate(data_size, elapsed_time);
-
-                        let sps = samples_per_second.floor();
-
-                        if buffer.len() == BUFFER_SIZE {
-                            buffer.pop_front();
-                        }
-                        buffer.push_back(sps);
-
-                        let max_sps: f64 = *buffer
-                            .iter()
-                            .max_by(|a, b| a.partial_cmp(b).unwrap())
-                            .unwrap_or(&sps);
-
-                        println!(
-                            "{} FPS : {} SPS : {} BPS (AVG SPS: {:.2})",
-                            refresh_rate.ceil(),
-                            sps,
-                            bytes_per_second.ceil(),
-                            max_sps
-                        );
-
-                        let _ = app_handle.emit("samplerate", max_sps);
-
-                        packet_size = 0;
-                        sample_size = 0;
-                        data_size = 0;
-                        start_time = Instant::now();
-                    }
-                    packet_size += 1;
-
-                    for block_location in (0..data.len()).step_by(block_size) {
-                        sample_size += 1;
-                        let block = &data[block_location..block_location + block_size];
-                        let sample_number = block[0];
-                        let mut channel_data = vec![];
-
-                        for channel in 0..6 {
-                            let offset = 1 + (channel * 2);
-                            let sample = u16::from_be_bytes([block[offset], block[offset + 1]]);
-                            channel_data.push(sample as f32);
-                        }
-                        sample_count += 1;
-                        if let Some(prev) = previous_sample_number {
-                            if sample_number.wrapping_sub(prev) > 1 {
-                                println!("Error: Sample Lost");
-                                samplelost += 1;
-                                let _ = app_handle.emit("samplelost", samplelost);
-                                break;
-                            } else if sample_number == prev {
-                                println!("Error: Duplicate Sample");
-                                break;
+            let _ = app_handle.emit("connection", "Connecting");
+            let (mut socket, _) = match connect(url.clone()) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("WiFi connection: {}", e); let _ = app_handle.emit("connection", "Disconnected"); thread::sleep(Duration::from_secs(2)); continue; }
+            };
+            if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = socket.get_mut() {
+                if tcp.set_read_timeout(Some(Duration::from_secs(3))).is_err() { thread::sleep(Duration::from_secs(2)); continue; }
+            }
+            let mut info = match StreamInfo::new("NPG-Lite", "EXG", channels as i32, 500.0, ChannelFormat::Float32, "uidwifi007") {
+                Ok(i) => i, Err(e) => { eprintln!("LSL info: {}", e); let _ = app_handle.emit("connection", "Error"); return; }
+            };
+            let mut desc = info.desc();
+            desc.append_child("resinfo").append_child_value("resolution", "12");
+            let outlet = match StreamOutlet::new(&info, 0, 360) {
+                Ok(o) => o, Err(e) => { eprintln!("LSL outlet: {}", e); let _ = app_handle.emit("connection", "Error"); return; }
+            };
+            let mut previous: Option<u8> = None;
+            let mut lost = 0usize;
+            let mut count = 0usize;
+            let mut start = Instant::now();
+            let mut last_valid = Instant::now();
+            let _ = app_handle.emit("samplelost", 0);
+            loop {
+                match socket.read_message() {
+                    Ok(Message::Binary(data)) => {
+                        if let Some(samples) = decode_wifi_packet(&data, channels) {
+                            for (seq, values) in samples {
+                                if let Some(prev) = previous {
+                                    let delta = seq.wrapping_sub(prev);
+                                    if delta == 0 { continue; }
+                                    lost += (delta - 1) as usize;
+                                }
+                                previous = Some(seq);
+                                if outlet.push_sample(&values).is_ok() { count += 1; last_valid = Instant::now(); }
                             }
-                        }
-
-                        previous_sample_number = Some(sample_number);
-                        previous_data = channel_data.clone();
-
-                        if let Err(err) = outlet.push_sample(&channel_data) {
-                            eprintln!("Failed to push sample: {}", err);
-                        }
-
-                        let _ = app_handle.emit("connection", "Connected");
-
-                        if sample_count % 100 == 0 {
-                            let _ = app_handle.emit("lsl", "uidwifi007");
-                        }
+                            if count > 0 {
+                                let _ = app_handle.emit("connection", "Connected");
+                                let _ = app_handle.emit("lsl", "uidwifi007");
+                            }
+                        } else { eprintln!("Unexpected packet length: {}", data.len()); }
                     }
+                    Ok(Message::Close(_)) => break,
+                    Ok(_) => {},
+                    Err(e) => { eprintln!("WiFi read: {}", e); break; }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("WebSocket error: {:?}", e);
-                    break;
+                if last_valid.elapsed() >= Duration::from_secs(3) { break; }
+                let elapsed = start.elapsed().as_secs_f64();
+                if elapsed >= 1.0 {
+                    let _ = app_handle.emit("samplerate", count as f64 / elapsed);
+                    let _ = app_handle.emit("samplelost", lost);
+                    count = 0;
+                    start = Instant::now();
                 }
             }
-            thread::sleep(Duration::from_millis(1));
+            drop(outlet);
+            let _ = app_handle.emit("connection", "Disconnected");
+            let _ = app_handle.emit("samplerate", 0.0);
+            thread::sleep(Duration::from_secs(2));
         }
     });
+    Ok(())
+}
+
+#[cfg(test)]
+mod wifi_tests {
+    use super::decode_wifi_packet;
+    #[test]
+    fn beast_channels_and_length() {
+        let mut packet = vec![0u8; 300];
+        for i in 0..6 { packet[1+2*i..3+2*i].copy_from_slice(&(100u16+i as u16).to_be_bytes()); }
+        let samples = decode_wifi_packet(&packet, 6).unwrap();
+        assert_eq!(samples.len(), 20);
+        assert_eq!(samples[0].1, vec![100.,101.,102.,103.,104.,105.]);
+        assert!(decode_wifi_packet(&packet[..299], 6).is_none());
+        assert!(decode_wifi_packet(&packet, 3).is_none());
+    }
+    #[test]
+    fn legacy_and_invalid() {
+        assert_eq!(decode_wifi_packet(&[0;13], 3).unwrap()[0].1.len(), 3);
+        assert!(decode_wifi_packet(&[], 3).is_none());
+        assert!(decode_wifi_packet(&[0;14], 3).is_none());
+        assert!(decode_wifi_packet(&[0;15], 4).is_none());
+    }
 }
 
 // ─── BLE ─────────────────────────────────────────────────────────────────────
